@@ -36,7 +36,11 @@ claude-agent run [name] [--new] [args...]
 claude-agent <name> [--new] [args...] - same, short form
 
 claude-agent profile list                    - profiles and their users
-claude-agent profile add <p> [user]          - add a profile (user: claude-<p>)
+claude-agent profile create <p> [user]       - create the user and everything the
+                                               profile needs, then add it; shows the
+                                               commands and asks first
+claude-agent profile add <p> [user]          - add a profile for an existing user
+                                               (user: claude-<p>)
 claude-agent profile remove <p>              - forget a profile (keeps the user)
 claude-agent profile default [<p>]           - show or set the default profile
 claude-agent profile set <name> <p>          - profile of a project
@@ -472,7 +476,8 @@ _claude_agent_profile_add() {
   entry="$(getent passwd "$u")"
   if [ -z "$entry" ]; then
     cat >&2 <<EOF
-no such user: $u, create it first (see docs/claude-agent.md):
+no such user: $u, create it with: claude-agent profile create $p $u
+or by hand:
   sudo useradd --system --user-group --groups $AGENT_GROUP \\
       --create-home --home-dir /home/$u --shell /usr/sbin/nologin $u
   sudo chmod 700 /home/$u
@@ -529,7 +534,11 @@ _claude_agent_profile_remove() {
   deffile="$(_claude_agent_file default-profile)"
   [ -f "$deffile" ] && IFS= read -r d < "$deffile"
   [ "$d" = "$p" ] && rm -f -- "$deffile"
-  echo "removed profile $p; user $u is kept (delete: sudo userdel -r $u)"
+  echo "removed profile $p; user $u is kept"
+  echo "to delete it, check that nothing is mounted in its home (userdel -r deletes"
+  echo "shared projects through bindfs), then delete it:"
+  echo "  findmnt -R $(_claude_agent_user_home "$u")   # must print nothing"
+  echo "  sudo userdel -r $u"
 }
 
 _claude_agent_profile_default() {
@@ -563,9 +572,100 @@ _claude_agent_profile_unset() {
   echo "profile of $1: default"
 }
 
+# Creates what a profile needs (group, system user, Claude Code, git identity),
+# showing every command and asking before running them. Steps already done
+# are skipped, so it can be re-run after a failure.
+_claude_agent_profile_create() {
+  [ -z "$1" ] && { echo "usage: claude-agent profile create <profile> [user]" >&2; return 1; }
+  local p="$1" u="${2:-claude-$1}" home name email
+  _claude_agent_valid_name "$p" || return 1
+  if ! [[ "$u" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
+    echo "bad user name: '$u'" >&2; return 1
+  fi
+  if [ -n "$(_claude_agent_kv_get "$(_claude_agent_file profiles)" "$p")" ]; then
+    echo "profile exists: $p" >&2; return 1
+  fi
+  if [ "$u" = "$(id -un)" ] || [ "$u" = root ]; then
+    echo "refusing: $u is root or you" >&2; return 1
+  fi
+  if [ ! -t 0 ]; then
+    echo "profile create asks for confirmation, run it in a terminal" >&2; return 1
+  fi
+
+  local -a what=() cmds=()
+  step() { what+=("$1"); cmds+=("$2"); }
+
+  if ! getent group "$AGENT_GROUP" >/dev/null; then
+    step "create group $AGENT_GROUP for all agent users" \
+      "sudo groupadd --system $(printf %q "$AGENT_GROUP")"
+  fi
+
+  if getent passwd "$u" >/dev/null; then
+    home="$(_claude_agent_user_home "$u")"
+    if ! id -nG -- "$u" | tr ' ' '\n' | grep -qxF -- "$AGENT_GROUP"; then
+      step "add existing user $u to group $AGENT_GROUP" \
+        "sudo usermod -aG $(printf %q "$AGENT_GROUP") $(printf %q "$u")"
+    fi
+  else
+    home="/home/$u"
+    step "create system user $u (not on the login screen, no login), home $home" \
+      "sudo useradd --system --user-group --groups $(printf %q "$AGENT_GROUP") --create-home --home-dir $(printf %q "$home") --shell /usr/sbin/nologin $(printf %q "$u")"
+    step "make $home private" \
+      "sudo chmod 700 $(printf %q "$home")"
+  fi
+
+  # as the agent: start in its home, it can't enter $PWD
+  local as="sudo -u $(printf %q "$u") -H bash -c"
+  if ! sudo -n -u "$u" test -x "$home/.local/bin/claude" 2>/dev/null; then
+    step "install Claude Code for $u (downloads and runs https://claude.ai/install.sh as $u)" \
+      "$as 'cd && curl -fsSL https://claude.ai/install.sh | bash'"
+  fi
+
+  name="$(git config --global user.name 2>/dev/null)"
+  email="$(git config --global user.email 2>/dev/null)"
+  if [ -n "$name" ] && [ -n "$email" ]; then
+    step "git identity of $u: $name <$email> (commits by the agent carry your name)" \
+      "$as 'cd && git config --global user.name \"\$1\" && git config --global user.email \"\$2\"' _ $(printf %q "$name") $(printf %q "$email")"
+  fi
+
+  if [ $(( 8#$(stat -c %a -- "$HOME") & 7 )) -ne 0 ]; then
+    step "close your home to other users, agents included ($HOME is $(stat -c %a -- "$HOME"))" \
+      "chmod o-rwx $(printf %q "$HOME")"
+  fi
+
+  echo "profile $p, user $u, home $home"
+  command -v bindfs >/dev/null || echo "note: bindfs is not installed, sharing needs it (e.g. sudo apt install bindfs)"
+  if [ ${#cmds[@]} -gt 0 ]; then
+    echo
+    echo "These commands will run:"
+    local i
+    for i in "${!cmds[@]}"; do
+      printf '\n  %d. %s\n     %s\n' "$((i + 1))" "${what[i]}" "${cmds[i]}"
+    done
+    echo
+    local answer
+    read -r -p "Run them? [y/N] " answer
+    case "$answer" in [yY]|[yY][eE][sS]) ;; *) echo "nothing done"; unset -f step; return 1 ;; esac
+    for i in "${!cmds[@]}"; do
+      echo "+ ${cmds[i]}"
+      if ! eval "${cmds[i]}"; then
+        echo "step $((i + 1)) failed; fix it and run the same command again" >&2
+        unset -f step; return 1
+      fi
+    done
+  else
+    echo "user $u is ready"
+  fi
+  unset -f step
+
+  _claude_agent_profile_add "$p" "$u" || return 1
+  echo "next: claude-agent --profile $p <project>   (log in to the Claude account on the first run)"
+}
+
 _claude_agent_profile() {
   case "$1" in
     ""|list)  _claude_agent_profile_list ;;
+    create)   shift; _claude_agent_profile_create "$@" ;;
     add)      shift; _claude_agent_profile_add "$@" ;;
     remove)   shift; _claude_agent_profile_remove "$@" ;;
     default)  shift; _claude_agent_profile_default "$@" ;;
@@ -673,7 +773,7 @@ _claude_agent_complete() {
       ;;
     profile)
       case "$pos" in
-        1) COMPREPLY=($(compgen -W "list add remove default set unset" -- "$cur")) ;;
+        1) COMPREPLY=($(compgen -W "list create add remove default set unset" -- "$cur")) ;;
         2)
           case "${words[2]}" in
             remove|default) COMPREPLY=($(compgen -W "$(_claude_agent_profile_names)" -- "$cur")) ;;

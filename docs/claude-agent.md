@@ -15,34 +15,27 @@ Once:
 
 ```bash
 sudo apt install bindfs
-sudo groupadd --system claude-agents
-chmod o-rwx ~                                  # the agents must not read your home
 ./install.sh claude-agent
 echo '[ -f ~/.claude-agent.sh ] && . ~/.claude-agent.sh' >> ~/.bashrc
 ```
 
-Per profile (`P=work` here):
+Per profile:
 
 ```bash
-P=work
-sudo useradd --system --user-group --groups claude-agents \
-    --create-home --home-dir /home/claude-$P --shell /usr/sbin/nologin claude-$P
-sudo chmod 700 /home/claude-$P
-sudo -u claude-$P -H bash -lc 'cd && curl -fsSL https://claude.ai/install.sh | bash'
-sudo -u claude-$P -H bash -c 'cd && git config --global user.name "$1" && git config --global user.email "$2"' \
-    _ "Your Name" "you@example.com"
-claude-agent profile add $P
+claude-agent profile create work
 ```
 
-Commands run as an agent start with `cd`: the agent can't enter your current
-directory.
+It creates what's missing (the `claude-agents` group, the system user
+`claude-work` with home `/home/claude-work`, Claude Code, your git identity
+for the agent) and adds the profile. It prints every command and runs them
+only after you confirm. For an existing user: `claude-agent profile add <p> <user>`.
 
 - System users (UID < 1000, `nologin`) don't appear on the login screen and
   can't log in.
 - You log in to the Claude account on the first run in that profile.
 - The agent has no SSH keys: it commits, you push.
 - Never add agents to `sudo`, `docker` or similar groups: that's root.
-- Agent instructions go to `/home/claude-$P/.claude/CLAUDE.md`.
+- Agent instructions go to `/home/claude-<profile>/.claude/CLAUDE.md`.
 
 Optional, no password for running as any agent
 (`sudo visudo -f /etc/sudoers.d/claude-agent`):
@@ -69,6 +62,9 @@ claude-agent list                         # projects, profiles, share status
 claude-agent unshare billing
 ```
 
+- Before deleting an agent user, unshare everything and check
+  `findmnt -R /home/claude-<profile>` prints nothing: `userdel -r` deletes
+  files through bindfs mounts, i.e. your projects.
 - `claude-agent <name>` shares a registered project first if needed, e.g.
   after a reboot. Arguments after the name go to `claude`.
 - `claude-agent help` lists all subcommands.

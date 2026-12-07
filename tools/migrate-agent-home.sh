@@ -34,6 +34,17 @@ to_home="$(getent passwd "$to" | cut -d: -f6)" || true
 [ "$from_home" != "$to_home" ] || die "both users have the same home: $to_home"
 [ -d "$from_home" ] && [ -d "$to_home" ] || die "a home directory is missing"
 
+# Anything mounted inside a home (bindfs shares) is someone else's data:
+# copying would duplicate it, and `userdel -r` later would delete it.
+mounted="$(findmnt -rn -o TARGET | awk -v a="$from_home/" -v b="$to_home/" \
+    'index($0 "/", a) == 1 || index($0 "/", b) == 1')"
+if [ -n "$mounted" ]; then
+    echo "error: mounted inside $from_home or $to_home, unmount first:" >&2
+    printf '  %s\n' $mounted >&2
+    echo "  e.g. sudo umount $from_home/projects/*" >&2
+    exit 1
+fi
+
 if pgrep -u "$from" >/dev/null; then
     echo "processes of $from are running, stop them first:" >&2
     ps -o pid,args -u "$from" >&2
@@ -129,5 +140,8 @@ $status. Next:
   - check: claude-agent --profile <profile> <project>    (history and login should be there)
   - recreate VMs as $to, e.g.:
       sudo -u $to -H bash -lc 'cd ~/vagrant/devbox && vagrant up'
-  - once all works, remove the old VMs and user ($from); not done here
+  - once all works, remove the old VMs and user ($from); not done here.
+    Before 'userdel -r $from', make sure nothing is mounted in its home,
+    or the shared projects get deleted with it:
+      findmnt -R $from_home      # must print nothing
 EOF
