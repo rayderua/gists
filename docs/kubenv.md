@@ -65,6 +65,10 @@ Other terminals keep their copy; run `kubenv reload` there to pick up the new
   lost: one that is in `~/.kube/config` but in no file in `config.d` (not
   split yet, or added by a tool running outside kubenv). Add it with
   `kubenv split`, or drop it with `kubenv merge force`.
+- They also refuse if two files define a cluster, user or context with the
+  same name but different content: kubectl would silently keep one, and a
+  context could point to the wrong cluster (common with k3s and kubeadm
+  configs). Rename them; `force` doesn't override this.
 - Before every `merge`, `save` and `restore`, `~/.kube/config` is backed up
   to `~/.kube/kubenv/backups/`:
 

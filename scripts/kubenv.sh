@@ -61,6 +61,8 @@ function _kubenv_usage()
     echo "        ${KUBENV_CONFIG_D}/*.yaml (does not touch per-cluster files)"
     echo "      - refuses if that would drop contexts that are in ${KUBENV_KUBECONFIG_DEFAULT}"
     echo "        but not in ${KUBENV_CONFIG_D}; 'kubenv merge force' drops them anyway"
+    echo "      - refuses if a cluster, user or context name is defined differently"
+    echo "        in several files (kubectl would silently keep one); rename them"
     echo "      - resets current context to 'null' afterwards, you need to switch manually"
     echo
     echo "split"
@@ -99,22 +101,22 @@ function _kubenv_use()
 {
     case "${1}" in
         "on")
-            KUBENV_ENABELED=0
+            KUBENV_ENABLED=1
             ;;
         "off")
-            KUBENV_ENABELED=1
+            KUBENV_ENABLED=0
             ;;
         *)
-            if [[ ${KUBENV_ENABELED} == 0 ]]
+            if [[ ${KUBENV_ENABLED} == 1 ]]
             then
-                KUBENV_ENABELED=1
+                KUBENV_ENABLED=0
             else
-                KUBENV_ENABELED=0
+                KUBENV_ENABLED=1
             fi
             ;;
     esac
 
-    if [[ ${KUBENV_ENABELED} == 0 ]]
+    if [[ ${KUBENV_ENABLED} == 1 ]]
     then
         echo "Enabled kubenv"
     else
@@ -124,6 +126,7 @@ function _kubenv_use()
 
 function _kubenv_ctx()
 {
+    local current_context c
     current_context=$(${KUBENV_KUBECTL} config current-context)
     case "${1}" in
         ""|all)
@@ -141,24 +144,24 @@ function _kubenv_ctx()
             echo "${current_context}"
             ;;
         "-")
-            if [[ ${KUBENV_ENABELED} == 1 ]]
+            if [[ ${KUBENV_ENABLED} == 0 ]]
             then
                 echo "kubenv is disabled"
             elif [[ "${KUBENV_PREV_CTX}" == "" ]]
             then
                 echo "No previous context"
-            else
-                ${KUBENV_KUBECTL} config use-context "${KUBENV_PREV_CTX}"
+            elif ${KUBENV_KUBECTL} config use-context "${KUBENV_PREV_CTX}"
+            then
                 KUBENV_PREV_CTX=${current_context}
             fi
             ;;
         *)
-            if [[ ${KUBENV_ENABELED} == 0 ]]
+            if [[ ${KUBENV_ENABLED} == 0 ]]
+            then
+                echo "kubenv is disabled"
+            elif ${KUBENV_KUBECTL} config use-context "${1}"
             then
                 KUBENV_PREV_CTX=${current_context}
-                ${KUBENV_KUBECTL} config use-context "${1}"
-            else
-                echo "kubenv is disabled"
             fi
             ;;
     esac
@@ -166,6 +169,7 @@ function _kubenv_ctx()
 
 function _kubenv_ns()
 {
+    local current_context current_namespace c
     current_context=$(${KUBENV_KUBECTL} config current-context)
     if [[ ${current_context} = "null" ]]
     then
@@ -190,24 +194,24 @@ function _kubenv_ns()
             echo "${current_namespace}"
             ;;
         "-")
-            if [[ ${KUBENV_ENABELED} == 1 ]]
+            if [[ ${KUBENV_ENABLED} == 0 ]]
             then
                 echo "kubenv is disabled"
             elif [[ "${KUBENV_PREV_NS}" == "" ]]
             then
                 echo "No previous namespace"
-            else
-                ${KUBENV_KUBECTL} config set-context "${current_context}" --namespace "${KUBENV_PREV_NS}"
+            elif ${KUBENV_KUBECTL} config set-context "${current_context}" --namespace "${KUBENV_PREV_NS}"
+            then
                 KUBENV_PREV_NS=${current_namespace}
             fi
             ;;
         *)
-            if [[ ${KUBENV_ENABELED} == 0 ]]
+            if [[ ${KUBENV_ENABLED} == 0 ]]
+            then
+                echo "kubenv is disabled"
+            elif ${KUBENV_KUBECTL} config set-context "${current_context}" --namespace "${1}"
             then
                 KUBENV_PREV_NS=${current_namespace}
-                ${KUBENV_KUBECTL} config set-context "${current_context}" --namespace "${1}"
-            else
-                echo "kubenv is disabled"
             fi
             ;;
     esac
@@ -247,8 +251,8 @@ function _kubenv_write()
 }
 
 # Removes temporary kubeconfig files of sessions that are gone from
-# ${KUBENV_SUFFIX}. Each session's file is named
-# kubenv.<host>.<shell-pid>.XXXXXXXXXX, so a file of this host is removed
+# ${KUBENV_SUFFIX}. Each session's file (and merge/save/restore temp file)
+# is named kubenv.<host>.<shell-pid>.*, so a file of this host is removed
 # as soon as its shell is no longer running. Files that can't be checked
 # this way (old kubenv.XXXXXXXXXX names, or another host sharing $HOME)
 # are removed once older than ${KUBENV_CLEANUP_AGE_MIN} minutes.
@@ -299,38 +303,54 @@ function _kubenv_cleanup_old()
     fi
 }
 
-# Collects all *.yaml/*.yml files in config.d and merges them into a
-# single valid kubeconfig (via 'kubectl config view --flatten').
-# The result is printed to stdout - the caller decides where to write it.
-function _kubenv_build_merged()
+# Prints the files in config.d that can be merged, one per line.
+function _kubenv_config_files()
 {
-    local files=()
     local f
+    for f in "${KUBENV_CONFIG_D}"/*.yaml "${KUBENV_CONFIG_D}"/*.yml
+    do
+        [[ -f "${f}" ]] || continue
+        if [[ "${f}" == *:* ]]
+        then
+            echo "Skipping ${f}: ':' in the name breaks KUBECONFIG, rename the file" >&2
+            continue
+        fi
+        echo "${f}"
+    done
+}
 
-    if [[ -d "${KUBENV_CONFIG_D}" ]]
-    then
-        for f in "${KUBENV_CONFIG_D}"/*.yaml "${KUBENV_CONFIG_D}"/*.yml
+# Fails if a cluster, user or context name is defined differently in
+# several files: kubectl keeps the first one and silently drops the rest,
+# so a context can end up on another cluster. The same name with the same
+# content (a context saved into several files) is fine.
+function _kubenv_check_names()
+{
+    local f line clashes
+    clashes=$(
+        for f in "${@}"
         do
-            [[ -f "${f}" ]] || continue
-            if [[ "${f}" == *:* ]]
-            then
-                echo "Skipping ${f}: ':' in the name breaks KUBECONFIG, rename the file" >&2
-                continue
-            fi
-            files+=("${f}")
-        done
-    fi
+            kubectl --kubeconfig="${f}" config view --raw --flatten --output=jsonpath='{range .clusters[*]}cluster{"\t"}{.name}{"\t"}{.cluster}{"\n"}{end}{range .users[*]}user{"\t"}{.name}{"\t"}{.user}{"\n"}{end}{range .contexts[*]}context{"\t"}{.name}{"\t"}{.context}{"\n"}{end}' 2>/dev/null \
+                | while IFS= read -r line; do printf '%s\t%s\n' "${line}" "${f##*/}"; done
+        done | awk -F'\t' '
+            { k = $1 " " $2 }
+            !(k in val) { val[k] = $3; files[k] = $4; next }
+            { files[k] = files[k] ", " $4 }
+            val[k] != $3 { clash[k] = 1 }
+            END { for (k in clash) print "  " k ": " files[k] }' | sort
+    )
 
-    if [[ ${#files[@]} -eq 0 ]]
-    then
-        echo "No cluster configs found in ${KUBENV_CONFIG_D}" >&2
-        return 1
-    fi
+    [[ -z "${clashes}" ]] && return 0
+    echo "Not rebuilding ${KUBENV_KUBECONFIG_DEFAULT}: these names are defined differently in several files:" >&2
+    echo "${clashes}" >&2
+    echo "Give them unique names in the files ('force' does not override this)" >&2
+    return 1
+}
 
-    local joined
-    joined=$(IFS=:; echo "${files[*]}")
-
-    KUBECONFIG="${joined}" kubectl config view --flatten --raw
+# Temp file for a merge/save/restore step, named like the session file
+# (kubenv.<host>.<pid>.*) so 'clean' removes it if the shell dies mid-way.
+function _kubenv_tmp()
+{
+    mktemp "${KUBENV_SUFFIX}kubenv.${HOSTNAME%%.*}.$$.${1}.XXXXXXXXXX"
 }
 
 # Prints backup files, oldest first (names sort by date).
@@ -409,10 +429,15 @@ function _kubenv_restore()
     # Take the backup aside first: backing up the current config below may
     # rotate the oldest backup away.
     local tmp
-    tmp=$(mktemp "${KUBENV_SUFFIX}restore.XXXXXXXXXX") || return 1
+    tmp=$(_kubenv_tmp restore) || return 1
     cp -- "${src}" "${tmp}" || { rm -f -- "${tmp}"; return 1; }
 
-    _kubenv_backup
+    if ! _kubenv_backup
+    then
+        echo "Backup of ${KUBENV_KUBECONFIG_DEFAULT} failed, not restoring" >&2
+        rm -f -- "${tmp}"
+        return 1
+    fi
     _kubenv_write "${KUBENV_KUBECONFIG_DEFAULT}" < "${tmp}"
     rm -f -- "${tmp}"
     cp "${KUBENV_KUBECONFIG_DEFAULT}" "${KUBENV_CONFIG}"
@@ -424,10 +449,18 @@ function _kubenv_restore()
 # Rebuilds ~/.kube/config from ~/.kube/config.d/*.yaml
 function _kubenv_merge()
 {
-    local force="${1}" tmp missing
+    local force="${1}" tmp missing files=() f
 
-    tmp=$(mktemp "${KUBENV_SUFFIX}merge.XXXXXXXXXX") || return 1
-    if ! _kubenv_build_merged > "${tmp}"
+    while IFS= read -r f; do files+=("${f}"); done < <(_kubenv_config_files)
+    if [[ ${#files[@]} -eq 0 ]]
+    then
+        echo "No cluster configs found in ${KUBENV_CONFIG_D}" >&2
+        return 1
+    fi
+    _kubenv_check_names "${files[@]}" || return 1
+
+    tmp=$(_kubenv_tmp merge) || return 1
+    if ! (IFS=:; KUBECONFIG="${files[*]}" kubectl config view --flatten --raw) > "${tmp}"
     then
         rm -f -- "${tmp}"
         return 1
@@ -448,10 +481,15 @@ function _kubenv_merge()
         return 1
     fi
 
-    _kubenv_backup
+    if ! _kubenv_backup
+    then
+        echo "Backup of ${KUBENV_KUBECONFIG_DEFAULT} failed, not rebuilding it" >&2
+        rm -f -- "${tmp}"
+        return 1
+    fi
     _kubenv_write "${KUBENV_KUBECONFIG_DEFAULT}" < "${tmp}"
     rm -f -- "${tmp}"
-    echo "Rebuilt ${KUBENV_KUBECONFIG_DEFAULT} from $(ls "${KUBENV_CONFIG_D}"/*.yaml "${KUBENV_CONFIG_D}"/*.yml 2>/dev/null | wc -l | tr -d ' ') file(s) in ${KUBENV_CONFIG_D}"
+    echo "Rebuilt ${KUBENV_KUBECONFIG_DEFAULT} from ${#files[@]} file(s) in ${KUBENV_CONFIG_D}"
 
     # pick up the result in the current session too
     cp "${KUBENV_KUBECONFIG_DEFAULT}" "${KUBENV_CONFIG}"
@@ -480,7 +518,7 @@ function _kubenv_save()
     local files=() f
     for f in "${KUBENV_CONFIG_D}"/*.yaml "${KUBENV_CONFIG_D}"/*.yml
     do
-        # files with ':' can't be merged (see _kubenv_build_merged)
+        # files with ':' can't be merged (see _kubenv_config_files)
         [[ -f "${f}" && "${f}" != *:* ]] || continue
         if kubectl --kubeconfig="${f}" config get-contexts --output=name 2>/dev/null | grep -qxF -- "${current_context}"
         then
@@ -500,7 +538,7 @@ function _kubenv_save()
     # The minified (--minify) config contains only the current
     # context/cluster/user.
     local cur tmp failed=0
-    cur=$(mktemp "${KUBENV_SUFFIX}save.XXXXXXXXXX") || return 1
+    cur=$(_kubenv_tmp save) || return 1
     if ! ${KUBENV_KUBECTL} config view --raw --minify --flatten > "${cur}"
     then
         rm -f -- "${cur}"
@@ -509,7 +547,7 @@ function _kubenv_save()
 
     for f in "${files[@]}"
     do
-        tmp=$(mktemp "${KUBENV_SUFFIX}save.XXXXXXXXXX") || { failed=1; break; }
+        tmp=$(_kubenv_tmp save) || { failed=1; break; }
         # The first file wins on name clashes, so the current values
         # replace the old ones while other entries of ${f} stay. ${f} may not exist yet,
         # kubectl skips missing files.
@@ -709,6 +747,6 @@ _kubenv_install_trap
 KUBENV_KUBECTL="kubectl --kubeconfig=${KUBENV_CONFIG}"
 KUBENV_PREV_CTX=""
 KUBENV_PREV_NS=""
-KUBENV_ENABELED=0
+KUBENV_ENABLED=1
 
 _kubenv_reset_context
