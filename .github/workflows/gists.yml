@@ -1,0 +1,23 @@
+# Publishes scripts/*.sh to gists. Needs the GIST_TOKEN secret: a token of
+# the gist owner with write access to gists.
+name: gists
+
+on:
+  push:
+    branches: [main]
+    paths: ["scripts/**", "tools/sync-gists.sh", ".github/workflows/gists.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency: gists
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: tools/sync-gists.sh
+        env:
+          GH_TOKEN: ${{ secrets.GIST_TOKEN }}
