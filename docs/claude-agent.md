@@ -66,5 +66,20 @@ claude-agent unshare billing
   `findmnt -R /home/claude-<profile>` prints nothing: `userdel -r` deletes
   files through bindfs mounts, i.e. your projects.
 - `claude-agent <name>` shares a registered project first if needed, e.g.
-  after a reboot. Arguments after the name go to `claude`.
+  after a logout or reboot. Arguments after the name go to `claude`; a prompt, a
+  subcommand or `-p` start a new session (add `-c` to continue).
 - `claude-agent help` lists all subcommands.
+
+## Limits
+
+The agent can't read your home, but it edits the shared projects, and
+some files there run code as you:
+
+- `.git/config` and `.git/hooks` are mounted read-only for the agent
+  (`core.fsmonitor` alone runs on every `git status`, e.g. in your prompt).
+  The agent still commits; `git config`, `remote add` or setting an
+  upstream fail for it. Submodules (`.git/modules`) are not covered.
+- Everything else you run is not covered: `Makefile`, `package.json`
+  scripts, `.pre-commit-config.yaml`, IDE run configs (`.idea`, `.vscode`).
+  Review the agent's changes before running them.
+- `share` accepts only directories inside your home, not the home itself.

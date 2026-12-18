@@ -5,7 +5,7 @@
 # Source it, don't run it. Install with ./install.sh, then add to ~/.bashrc:
 #   [ -f ~/.claude-agent.sh ] && . ~/.claude-agent.sh
 #
-# Shares are bindfs mounts and are not persisted: they are gone after a reboot.
+# Shares are bindfs mounts that end with your session; `run` mounts them again.
 # Run `claude-agent help` for the list of subcommands.
 # Setup (agent users, bindfs, sudo): docs/claude-agent.md
 
@@ -31,8 +31,9 @@ claude-agent unshare <name>        - stop sharing a project (in all profiles,
 claude-agent shell                 - shell as the agent user
 claude-agent run [name] [--new] [args...]
                                    - run claude in a project, continuing its
-                                     last session (--new: start a fresh one);
-                                     a registered project is shared first
+                                     last session (--new, a prompt or -p:
+                                     a fresh one); a registered project is
+                                     shared first
 claude-agent <name> [--new] [args...] - same, short form
 
 claude-agent profile list                    - profiles and their users
@@ -52,7 +53,8 @@ Without configured profiles, the profile "default" runs as $AGENT_USER.
 
 share without a path uses the registered path for <name>, or \$PWD if <name>
 is not registered yet. share with a path registers/updates <name>.
-Shares do not survive a reboot.
+Only directories inside your home can be shared, not the home itself.
+Shares do not survive a logout or reboot; run mounts them again.
 
 Config: $(dirname -- "$AGENT_CONFIG")/
   projects, profiles, project-profiles: "key:value" per line
@@ -218,6 +220,19 @@ _claude_agent_is_shared() {
     $2 == n && (p == "" || $1 == p) { found = 1 } END { exit !found }'
 }
 
+# is the share of <name> in the loaded profile dead: bindfs is killed when
+# you log out, but the mount is still there and every access to it fails
+_claude_agent_is_dead() {
+  [ "$(sudo -u "$_CA_USER" sh -c 'test -d "$1" || echo dead' _ "$_CA_PROJECTS/$1")" = dead ]
+}
+
+_claude_agent_umount() {
+  # lazy for a dead share: the mounts inside it can't be reached
+  local how=-R
+  _claude_agent_is_dead "$1" && how=-l
+  sudo umount "$how" -- "$_CA_PROJECTS/$1"
+}
+
 # ---------- subcommands ----------
 
 # print "col<TAB>col..." rows as aligned columns under a header
@@ -310,6 +325,14 @@ _claude_agent_share() {
   src="$(realpath -e -- "$src")" || return 1
   [ -d "$src" ] || { echo "not a directory: $src" >&2; return 1; }
 
+  # only directories inside your home, not the home itself (keys, configs)
+  local home
+  home="$(realpath -e -- "$HOME")" || return 1
+  case "$src/" in "$home"/?*) ;; *)
+    echo "refusing to share $src: only directories inside $home can be shared" >&2
+    return 1 ;;
+  esac
+
   # never share an agent's own home (or a part of it) with an agent
   while IFS=$'\t' read -r p u; do
     h="$(_claude_agent_user_home "$u")"
@@ -322,7 +345,11 @@ _claude_agent_share() {
   _claude_agent_select "$name" || return 1
 
   if _claude_agent_is_shared "$name" "$_CA_PROFILE"; then
-    echo "already shared in profile $_CA_PROFILE: $name" >&2; return 1
+    if ! _claude_agent_is_dead "$name"; then
+      echo "already shared in profile $_CA_PROFILE: $name" >&2; return 1
+    fi
+    echo "share of $name is dead, mounting it again"
+    _claude_agent_umount "$name" || return 1
   fi
 
   # register or update
@@ -338,7 +365,22 @@ _claude_agent_share() {
   sudo -u "$_CA_USER" mkdir -p -- "$tgt" || return 1
   # no "--" here: bindfs appends its own fuse options after the paths
   sudo bindfs --map="$map" "$src" "$tgt" || return 1
+  if ! _claude_agent_protect_git "$src" "$tgt"; then
+    echo "could not protect $src/.git, not sharing" >&2
+    sudo umount -R -- "$tgt"; return 1
+  fi
   echo "shared ($_CA_PROFILE): $src -> $tgt"
+}
+
+# Mount .git/config and .git/hooks read-only over the share: git runs them
+# as you (core.fsmonitor on every `git status`). Commits still work.
+_claude_agent_protect_git() {
+  local src="$1" tgt="$2" p
+  [ -d "$src/.git" ] || return 0
+  mkdir -p -- "$src/.git/hooks" || return 1
+  for p in config hooks; do
+    sudo mount --bind -o ro -- "$src/.git/$p" "$tgt/.git/$p" || return 1
+  done
 }
 
 _claude_agent_unshare() {
@@ -354,7 +396,7 @@ _claude_agent_unshare() {
   fi
   for p in $profiles; do
     _claude_agent_load "$p" || { rc=1; continue; }
-    if sudo umount -- "$_CA_PROJECTS/$name"; then
+    if _claude_agent_umount "$name"; then
       sudo -u "$_CA_USER" rmdir -- "$_CA_PROJECTS/$name" 2>/dev/null
       echo "unshared ($p): $name"
     else
@@ -379,7 +421,7 @@ _claude_agent_run() {
 
   local dir="$_CA_PROJECTS"
   if [ -n "$name" ]; then
-    if ! _claude_agent_is_shared "$name" "$_CA_PROFILE"; then
+    if ! _claude_agent_is_shared "$name" "$_CA_PROFILE" || _claude_agent_is_dead "$name"; then
       # share registered projects on demand; an unknown name is more likely
       # a typo than a request to share $PWD
       if [ -z "$(_claude_agent_cfg_get "$name")" ]; then
@@ -406,18 +448,16 @@ _claude_agent_run() {
   sudo -u "$_CA_USER" -H bash -lc "$cmd" bash "$@"
 }
 
-# continue by default, unless the args already pick a session or are not
-# an interactive/prompt run (subcommands, --help, --version)
+# continue by default, unless the args start with a word (a subcommand or a
+# prompt; pass -c to continue with a prompt), pick a session, print once
+# (-p) or ask for help/version
 _claude_agent_should_continue() {
-  case "$1" in
-    mcp|config|doctor|update|install|plugin|setup-token|migrate-installer|agents)
-      return 1 ;;
-  esac
+  case "$1" in [!-]*) return 1 ;; esac
   local a
   for a in "$@"; do
     case "$a" in
       -c|--continue|-r|--resume|--resume=*|--session-id|--session-id=*|--from-pr*|\
-      -h|--help|-v|--version)
+      -p|--print|-h|--help|-v|--version)
         return 1 ;;
     esac
   done
